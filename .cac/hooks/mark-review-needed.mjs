@@ -8,7 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { projectDir, readStdinJson, toPosix, say, fastOff, runFailOpen } from './lib/io.mjs';
+import { projectDir, readStdinJson, toPosix, say, fastOff, runFailOpen, writeFileAtomic } from './lib/io.mjs';
 
 const LOCK_STALE_MS = 5000;
 const LOCK_WAIT_MS = 1000;
@@ -85,15 +85,15 @@ runFailOpen(async () => {
     rel = toPosix(relId);
   }
 
-  const folded = path.posix.normalize(rel);
+  const folded = path.posix.normalize(rel).replace(/^(?:\.\/)+/, '');
   if (folded === '' || folded === '.' || folded === '..' || folded.startsWith('../')) {
     say(`[mark-review-needed] 未登记 ${litAbs}：路径折叠后越出项目根目录（${folded || '空'}）`);
     return;
   }
   rel = folded;
 
-  // 豁免 1：顶层框架与工具目录
-  if (/^(tools|\.cac)\//.test(rel)) return;
+  // 豁免 1：顶层框架（含多宿主共存目录 .claude/.agents/.cursor）与工具目录
+  if (/^(?:tools|\.(?:cac|claude|agents|cursor))\//.test(rel)) return;
   // 豁免 2：纯文档与配置文件后缀
   if (/\.(md|txt|json|yaml|yml|toml|lock|log|gitignore|prettierrc|eslintrc)$/i.test(rel)) return;
   if (/\.env(\.(local|development|production|staging|test))?$/i.test(rel)) return;
@@ -112,7 +112,7 @@ runFailOpen(async () => {
       if (lines.includes('clean')) lines = [];
     }
     if (!lines.includes(rel)) lines.push(rel);
-    fs.writeFileSync(stateFile, lines.length ? lines.join('\n') + '\n' : '', 'utf8');
+    writeFileAtomic(stateFile, lines.length ? lines.join('\n') + '\n' : '');
   } finally {
     releaseLock(fd, lockFile);
   }

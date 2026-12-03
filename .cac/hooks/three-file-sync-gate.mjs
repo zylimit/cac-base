@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  projectDir, readStdinJson, readTextFile, gitStateOf, porcelainZ, classifyChange,
+  projectDir, readStdinJson, readTextFile, writeFileAtomic, gitStateOf, porcelainZ, classifyChange,
   emit, gateModeOf, runFailClosed,
 } from './lib/io.mjs';
 import { gateLog } from './lib/gatelog.mjs';
@@ -63,8 +63,7 @@ function readStrikes(file, sig) {
 }
 
 function writeStrikes(file, sig, n) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `sig=${sig}\ncount=${n}\n`, 'utf8');
+  writeFileAtomic(file, `sig=${sig}\ncount=${n}\n`);
 }
 
 runFailClosed(async () => {

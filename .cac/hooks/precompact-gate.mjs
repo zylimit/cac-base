@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   projectDir, readStdinJson, readTextFile, pendingReviewFiles, gitStateOf, porcelainZ,
-  classifyChange, emit, gateModeOf, runFailOpen,
+  classifyChange, emit, gateModeOf, runFailOpen, writeFileAtomic,
 } from './lib/io.mjs';
 import { gateLog } from './lib/gatelog.mjs';
 
@@ -57,8 +57,7 @@ runFailOpen(async () => {
   }
 
   try {
-    fs.mkdirSync(path.dirname(mark), { recursive: true });
-    fs.writeFileSync(mark, `${now}\n`, 'utf8');
+    writeFileAtomic(mark, `${now}\n`);
   } catch (_e) { /* 写冷却标记失败最多多拦一次 */ }
 
   const reason = `压缩前守门：${dirtyReason}。上下文压缩会将对话正文替换为摘要，未落盘决策极易丢失——请先派 progress-recorder（/record）固化本轮决策/完成项并处理待审项，再重试压缩（本次拦截后 10 分钟内自动放行）。`;

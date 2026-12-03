@@ -10,8 +10,8 @@ set -euo pipefail
 
 usage_die() {
   printf 'setup: %s\n' "$1" >&2
-  printf 'Usage: ./setup.sh [install|upgrade|uninstall|doctor] [--target <dir> | <dir>] [--dry-run] [--with-tests] [--with-harness] [--force] [--uninstall] [--hook-form string|exec]\n' >&2
-  printf 'Valid options: --target <dir>  --dry-run  --with-tests  --with-harness  --force  --uninstall  --hook-form string|exec  --json  --write  --check  --leak  --strict-syntax  --out <path>  -h|--help\n' >&2
+  printf 'Usage: ./setup.sh [install|upgrade|uninstall|doctor] [--target <dir> | <dir>] [--dry-run] [--with-tests] [--with-harness] [--force] [--uninstall] [--source-check] [--hook-form string|exec]\n' >&2
+  printf 'Valid options: --target <dir>  --dry-run  --with-tests  --with-harness  --force  --uninstall  --source-check  --hook-form string|exec  --json  --write  --check  --leak  --strict-syntax  --out <path>  -h|--help\n' >&2
   exit 2
 }
 
@@ -33,7 +33,7 @@ for arg in "$@"; do
     continue
   fi
   case "$arg" in
-    -h|--help|--dry-run|--with-tests|--with-harness|--force|--uninstall|--json|--write|--check|--leak|--strict-syntax)
+    -h|--help|--dry-run|--with-tests|--with-harness|--force|--uninstall|--source-check|--json|--write|--check|--leak|--strict-syntax)
       ;;
     --target|--hook-form|--out)
       prev_need_val="$arg"

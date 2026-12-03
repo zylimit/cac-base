@@ -11,7 +11,7 @@ import { gateLog } from './lib/gatelog.mjs';
 
 const WRITER_SUBAGENTS = new Set(['implementer', 'tester']);
 
-const EXEMPT = /^(?:\.cac\/|domain\/|docs\/|AGENTS\.md$|Product-Spec|DEV-PLAN|progress(?:\.archive)?\.md$|CHANGELOG)|\.(?:md|json|toml|sh|ps1)$/i;
+const EXEMPT = /^(?:\.(?:cac|claude|agents|cursor)\/|domain\/|docs\/|AGENTS\.md$|Product-Spec|DEV-PLAN|progress(?:\.archive)?\.md$|CHANGELOG)|\.(?:md|json|toml|sh|ps1)$/i;
 const SOURCE = /(?:^|\/)(?:src|app|lib|components|pages|api|server|client|utils|models|services)\//;
 
 function normalizeTarget(rawPath, root) {

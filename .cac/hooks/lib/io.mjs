@@ -5,6 +5,7 @@
 //
 // 输出一律 fs.writeSync：管道下 process.stdout.write 异步退出会截断 JSON。
 // 所有子进程调用统一 shell: false + windowsHide: true。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,6 +27,51 @@ export function readTextFile(file) {
   } catch (e) {
     if (e && e.code === 'ENOENT') return { text: null, absent: true, error: null };
     return { text: null, absent: false, error: e };
+  }
+}
+
+const ATOMIC_RENAME_BACKOFF_MS = [10, 25, 50];
+
+/**
+ * 原子写文本文件（同目录加密随机临时文件 + renameSync），避免并发调用下状态/去重/计数文件被读到半截。
+ * Windows 下若目标文件被短时占用导致 renameSync 抛 EPERM/EBUSY，先按 [10, 25, 50]ms 退避重试 3 次，
+ * 仍占用或跨设备 EXDEV 时回退为直接 writeFileSync 并尽力清理临时文件。
+ */
+export function writeFileAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const base = path.basename(filePath);
+  const nonce = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const tmpName = `${base.startsWith('.') ? base : `.${base}`}.tmp-${nonce}`;
+  const tmpPath = path.join(dir, tmpName);
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    let lastErr = null;
+    for (let attempt = 0; attempt <= ATOMIC_RENAME_BACKOFF_MS.length; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = err && err.code;
+        if ((code === 'EPERM' || code === 'EBUSY') && attempt < ATOMIC_RENAME_BACKOFF_MS.length) {
+          try {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ATOMIC_RENAME_BACKOFF_MS[attempt]);
+          } catch (_e) { /* ignore */ }
+          continue;
+        }
+        if (code === 'EPERM' || code === 'EBUSY' || code === 'EXDEV') {
+          fs.writeFileSync(filePath, content, 'utf8');
+          try { fs.rmSync(tmpPath, { force: true }); } catch (_e) { /* ignore */ }
+          return;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch (_e) { /* ignore */ }
+    throw err;
   }
 }
 
@@ -373,7 +419,7 @@ const CAC_RUNTIME_STATE_FILES = new Set([
 
 /** 判断相对项目根路径是否属于 .cac 运行态文件。 */
 export function isCacRuntimeState(rawPath) {
-  const p = toPosix(rawPath);
+  const p = path.posix.normalize(toPosix(rawPath)).replace(/^(?:\.\/)+/, '');
   if (CAC_RUNTIME_STATE_FILES.has(p) || p.endsWith('/signals.jsonl')) return true;
   return CAC_RUNTIME_STATE_PREFIXES.some((pre) => p.startsWith(pre));
 }
@@ -415,14 +461,15 @@ export function porcelainZ(root, extraArgs = []) {
 
 /**
  * 改动路径归类（供 three-file-sync-gate 与 precompact-gate 共用口径）。
+ * 先折叠 `./` 与 `..`（如 `.claude/../src/app.ts` → `src/app.ts`），防止跨宿主目录名穿越绕过源码判定。
  * @returns {'progress'|'spec'|'changelog'|'ignore'|'code'|'other'}
  */
 export function classifyChange(rawPath) {
-  const p = toPosix(rawPath);
+  const p = path.posix.normalize(toPosix(rawPath)).replace(/^(?:\.\/)+/, '');
   if (p === 'progress.md') return 'progress';
   if (p === 'Product-Spec.md') return 'spec';
   if (p === 'Product-Spec-CHANGELOG.md') return 'changelog';
-  if (/(^|\/)(\.cac\/(\.runtime|evidence|harness\/(state|receipts|waivers|trend|evidence)|worktrees|agent-memory)|node_modules|out|dist|build|release)\//.test(p)) {
+  if (/(^|\/)(\.cac\/(\.runtime|evidence|harness\/(state|receipts|waivers|trend|evidence)|worktrees|agent-memory)|\.claude|\.agents|\.cursor|node_modules|out|dist|build|release)\//.test(p)) {
     return 'ignore';
   }
   if (/(^|\/)\.cac\/\.(needs-review|needs-review\.lock|tdd-exempt|red-verified|static-gate|degraded-review|fast-mode|subagent-reminded|three-file-sync-advised|tdd-gate-advised|stop-gate-strikes|stop-gate-advised|precompact-block-epoch|async-verify-last|credentials\.json)$/.test(p)) {

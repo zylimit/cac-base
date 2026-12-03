@@ -61,6 +61,52 @@ function toPosix(p) {
   return String(p ?? '').replace(/\\/g, '/');
 }
 
+function normDirKey(p) {
+  if (!p) return '';
+  let abs = path.resolve(String(p));
+  try {
+    abs = fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs);
+  } catch {
+    try { abs = fs.realpathSync(abs); } catch { /* keep abs */ }
+  }
+  const posix = toPosix(abs).replace(/\/+$/, '') || '/';
+  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+}
+
+function sameDirPath(a, b) {
+  if (!a || !b) return false;
+  return normDirKey(a) === normDirKey(b);
+}
+
+const CMD_UNSAFE_PATH_RE = /["%\r\n!&|<>^]/;
+
+function probeCliVersion(binPath) {
+  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(binPath)) {
+    if (CMD_UNSAFE_PATH_RE.test(binPath)) {
+      return {
+        status: -1,
+        stdout: '',
+        stderr: '',
+        error: new Error('unsafe cmd.exe metacharacter in CLI path'),
+      };
+    }
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    return spawnSync(comspec, ['/d', '/v:off', '/s', '/c', `""${binPath}" --version"`], {
+      shell: false,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+  }
+  return spawnSync(binPath, ['--version'], {
+    shell: false,
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+}
+
 function hasYamlFrontmatterHeader(rawText) {
   const text = String(rawText ?? '').replace(/^\uFEFF/, '');
   return /^---(?:[ \t]*\r?\n|[ \t]*$)/.test(text);
@@ -87,28 +133,68 @@ function hashLfFile(fullPath) {
   return createHash('sha256').update(norm).digest('hex');
 }
 
+function isRegularFileSafe(p) {
+  try {
+    return fs.existsSync(p) && fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function win32RunnableExts() {
+  const raw = String(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .map((s) => s.trim())
+    .filter((s) => s && s.toLowerCase() !== '.ps1');
+  const preferred = ['.exe', '.cmd', '.bat', '.com'];
+  const ordered = [];
+  const seen = new Set();
+  for (const p of preferred) {
+    const match = raw.find((e) => e.toLowerCase() === p);
+    if (match && !seen.has(p)) {
+      seen.add(p);
+      ordered.push(match);
+    }
+  }
+  for (const e of raw) {
+    const low = e.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      ordered.push(e);
+    }
+  }
+  if (ordered.length === 0) return ['.exe', '.cmd', '.bat', '.com'];
+  return ordered;
+}
+
 function whichCmd(exe) {
   if (!exe) return null;
   if (exe.includes('/') || exe.includes('\\')) {
-    return fs.existsSync(exe) ? exe : null;
+    return isRegularFileSafe(exe) ? exe : null;
   }
   const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  const exts = process.platform === 'win32'
-    ? String(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD;.PS1').split(';').map((s) => s.trim()).filter(Boolean)
-    : [''];
-  for (const d of dirs) {
-    if (process.platform === 'win32') {
-      const direct = path.join(d, exe);
-      if (fs.existsSync(direct) && fs.statSync(direct).isFile()) return direct;
-    }
-    for (const ext of exts) {
-      const cand = path.join(d, exe + ext);
-      try {
-        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
-      } catch {
-        /* ignore */
+  if (process.platform === 'win32') {
+    const hasExt = path.extname(exe) !== '';
+    const exts = win32RunnableExts();
+    for (const d of dirs) {
+      if (hasExt) {
+        const direct = path.join(d, exe);
+        if (isRegularFileSafe(direct)) return direct;
+        continue;
+      }
+      for (const ext of exts) {
+        const variants = [...new Set([ext.toLowerCase(), ext.toUpperCase(), ext])];
+        for (const v of variants) {
+          const cand = path.join(d, exe + v);
+          if (isRegularFileSafe(cand)) return cand;
+        }
       }
     }
+    return null;
+  }
+  for (const d of dirs) {
+    const cand = path.join(d, exe);
+    if (isRegularFileSafe(cand)) return cand;
   }
   return null;
 }
@@ -116,19 +202,22 @@ function whichCmd(exe) {
 function findExecutableInDir(dir, name) {
   if (!dir) return null;
   if (process.platform === 'win32') {
-    for (const ext of ['.exe', '.cmd', '.bat', '']) {
-      const cand = path.join(dir, name + ext);
-      try {
-        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
-      } catch {
-        /* ignore */
+    const hasExt = path.extname(name) !== '';
+    if (hasExt) {
+      const direct = path.join(dir, name);
+      return isRegularFileSafe(direct) ? direct : null;
+    }
+    for (const ext of ['.exe', '.cmd', '.bat', '.com']) {
+      for (const v of [ext, ext.toUpperCase()]) {
+        const cand = path.join(dir, name + v);
+        if (isRegularFileSafe(cand)) return cand;
       }
     }
     return null;
   }
   const cand = path.join(dir, name);
   try {
-    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+    if (isRegularFileSafe(cand)) {
       fs.accessSync(cand, fs.constants.X_OK);
       return cand;
     }
@@ -176,37 +265,59 @@ function hasCacDir(dirPath) {
   }
 }
 
-function resolveDefaultDoctorRoot() {
+function resolveSelfRoot() {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+}
+
+function resolveDefaultDoctorRoot(sourceCheck = false) {
+  const selfRoot = resolveSelfRoot();
+  if (sourceCheck) return selfRoot;
   const cwd = process.cwd();
   if (hasCacDir(cwd)) return '.';
-  const selfRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
   if (hasCacDir(selfRoot)) return selfRoot;
   return '.';
 }
 
 function parseDoctorArgs(argv) {
   let jsonMode = false;
+  let sourceCheck = false;
   let rootArg = null;
+  const setTarget = (val, label) => {
+    if (rootArg !== null) {
+      process.stderr.write(`doctor: duplicate target specified (${rootArg} vs ${val} via ${label})\n`);
+      process.exit(2);
+    }
+    rootArg = val;
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') {
       jsonMode = true;
-    } else if (a === '--root') {
+    } else if (a === '--source-check') {
+      sourceCheck = true;
+    } else if (a === '--root' || a === '--target') {
       const next = argv[++i];
       if (!next || next.startsWith('-')) {
-        process.stderr.write('doctor: --root requires a directory path\n');
+        process.stderr.write(`doctor: ${a} requires a directory path\n`);
         process.exit(2);
       }
-      rootArg = next;
+      setTarget(next, a);
     } else if (a.startsWith('--root=')) {
       const val = a.slice(7);
       if (!val) {
         process.stderr.write('doctor: --root requires a directory path\n');
         process.exit(2);
       }
-      rootArg = val;
+      setTarget(val, '--root=');
+    } else if (a.startsWith('--target=')) {
+      const val = a.slice(9);
+      if (!val) {
+        process.stderr.write('doctor: --target requires a directory path\n');
+        process.exit(2);
+      }
+      setTarget(val, '--target=');
     } else if (a === '-h' || a === '--help') {
-      process.stdout.write('usage: node .cac/scripts/doctor.mjs [target-dir] [--root <dir>] [--json]\n');
+      process.stdout.write('usage: node .cac/scripts/doctor.mjs [target-dir] [--root <dir> | --target <dir>] [--source-check] [--json]\n');
       process.exit(0);
     } else if (a.startsWith('-')) {
       process.stderr.write(`doctor: unknown option: ${a}\n`);
@@ -221,8 +332,9 @@ function parseDoctorArgs(argv) {
   const explicitRoot = rootArg !== null;
   return {
     jsonMode,
+    sourceCheck,
     explicitRoot,
-    rootArg: explicitRoot ? rootArg : resolveDefaultDoctorRoot(),
+    rootArg: explicitRoot ? rootArg : resolveDefaultDoctorRoot(sourceCheck),
   };
 }
 
@@ -295,12 +407,12 @@ function verifyManifestFile(root, relManifestPath, label, { ok, bad, note }) {
   }
 }
 
-export function runDoctor(rawTarget, { jsonMode = false, explicitRoot } = {}) {
+export function runDoctor(rawTarget, { jsonMode = false, explicitRoot, sourceCheck = false } = {}) {
   const hasExplicit =
     explicitRoot !== undefined
       ? Boolean(explicitRoot)
       : rawTarget !== undefined && rawTarget !== null && rawTarget !== '';
-  const effectiveTarget = hasExplicit ? String(rawTarget) : resolveDefaultDoctorRoot();
+  const effectiveTarget = hasExplicit ? String(rawTarget) : resolveDefaultDoctorRoot(sourceCheck);
   const segs = String(effectiveTarget).split(/[\\/]+/);
   if (segs.includes('..')) {
     process.stderr.write(`doctor: 路径不安全（含 '..'）：${effectiveTarget}\n`);
@@ -560,11 +672,38 @@ export function runDoctor(rawTarget, { jsonMode = false, explicitRoot } = {}) {
       bad(`.cac/scripts/${s} 缺失`);
     }
   }
-  if (fs.existsSync(path.join(root, 'setup.sh')) && fs.existsSync(path.join(root, '.git'))) {
+  const isDetectedSourceRepo =
+    fs.existsSync(path.join(root, 'scripts', 'cac-base.mjs')) &&
+    fs.existsSync(path.join(root, 'setup.ps1'));
+  const isSourceMode = Boolean(sourceCheck || isDetectedSourceRepo);
+  if (isSourceMode || (fs.existsSync(path.join(root, 'setup.sh')) && fs.existsSync(path.join(root, '.git')))) {
     if (fs.existsSync(path.join(root, 'scripts', 'cac-base.mjs'))) {
       ok('scripts/cac-base.mjs 存在（框架源仓）');
     } else {
       bad('scripts/cac-base.mjs 缺失（框架源仓）');
+    }
+    const setupPs1Path = path.join(root, 'setup.ps1');
+    if (sourceCheck) {
+      if (fs.existsSync(setupPs1Path) && fs.statSync(setupPs1Path).isFile()) {
+        ok('setup.ps1 存在（框架源仓）');
+      } else {
+        bad('setup.ps1 缺失（框架源仓）');
+      }
+    }
+    const setupShPath = path.join(root, 'setup.sh');
+    if (fs.existsSync(setupShPath) && fs.statSync(setupShPath).isFile()) {
+      if (process.platform !== 'win32') {
+        const mode = fs.statSync(setupShPath).mode;
+        if ((mode & 0o111) !== 0) {
+          ok('setup.sh 具备 POSIX 可执行权限 (+x)');
+        } else {
+          bad('setup.sh 缺少 POSIX 可执行权限（请运行 chmod +x setup.sh）');
+        }
+      } else {
+        ok('setup.sh 存在（框架源仓）');
+      }
+    } else if (isSourceMode) {
+      bad('setup.sh 缺失（框架源仓）');
     }
   }
 
@@ -583,18 +722,35 @@ export function runDoctor(rawTarget, { jsonMode = false, explicitRoot } = {}) {
     note('未检测到 git；git 相关治理与提交钩子能力受限');
   }
 
+  // 下游 Git 仓库 .gitignore 建议（排除框架源仓；F-03 边界守卫防外层父目录 .git 误判）
+  if (!isSourceMode && gitBin) {
+    const gitOpts = { cwd: root, shell: false, windowsHide: true, encoding: 'utf8', timeout: 5000 };
+    const rev = spawnSync(gitBin, ['-c', 'core.quotePath=false', 'rev-parse', '--show-toplevel'], gitOpts);
+    const topLevel = rev.status === 0 ? String(rev.stdout || '').trim() : '';
+    if (topLevel) {
+      const ownRepo = sameDirPath(topLevel, root) || fs.existsSync(path.join(root, '.git'));
+      const trackedSubdir = !ownRepo && spawnSync(gitBin, ['ls-files', '--error-unmatch', '.'], gitOpts).status === 0;
+      if (ownRepo || trackedSubdir) {
+        const ignDir = spawnSync(gitBin, ['check-ignore', '-q', '.cac'], gitOpts).status === 0;
+        const ignInside = !ignDir && spawnSync(gitBin, ['check-ignore', '-q', '.cac/settings.json'], gitOpts).status === 0;
+        const trackedOut = !ignDir && !ignInside
+          ? spawnSync(gitBin, ['ls-files', '.cac'], gitOpts)
+          : null;
+        const isTracked = Boolean(trackedOut && trackedOut.status === 0 && String(trackedOut.stdout || '').trim().length > 0);
+        if (!ignDir && !ignInside && !isTracked) {
+          note('当前 Git 仓库尚未忽略或跟踪 .cac/（建议在 .gitignore 中添加 /.cac/，或显式提交受管配置以防误提交运行态文件）');
+        }
+      }
+    }
+  }
+
   let foundCliName = null;
   let foundCliVer = '';
   for (const cand of CODEAGENT_CANDIDATES) {
     const bin = resolveCodeagentCmd(cand);
     if (bin) {
       foundCliName = cand;
-      const vr = spawnSync(bin, ['--version'], {
-        shell: false,
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: 5000,
-      });
+      const vr = probeCliVersion(bin);
       if (!vr.error && vr.stdout) {
         foundCliVer = String(vr.stdout).trim().split(/\r?\n/)[0] || '';
       }
@@ -721,7 +877,7 @@ export function runDoctor(rawTarget, { jsonMode = false, explicitRoot } = {}) {
 
 const isMain = process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
 if (isMain) {
-  const { jsonMode, rootArg, explicitRoot } = parseDoctorArgs(process.argv.slice(2));
-  const exitCode = runDoctor(rootArg, { jsonMode, explicitRoot });
+  const { jsonMode, sourceCheck, rootArg, explicitRoot } = parseDoctorArgs(process.argv.slice(2));
+  const exitCode = runDoctor(rootArg, { jsonMode, explicitRoot, sourceCheck });
   process.exit(exitCode);
 }

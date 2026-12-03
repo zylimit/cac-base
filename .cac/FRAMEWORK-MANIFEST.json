@@ -145,8 +145,8 @@
     },
     {
       "path": ".cac/hooks/dangerous-command-guard.mjs",
-      "sha256": "04066c69bb68b761b11c83308a49baf257c120dac0207c61aa7d5750fca7ebda",
-      "bytes": 14658
+      "sha256": "d25130084e582ed85025c39aaa8079a7263c811e2d4e6502571b2e025e8d7b87",
+      "bytes": 39066
     },
     {
       "path": ".cac/hooks/detect-feedback-signal.mjs",
@@ -165,8 +165,8 @@
     },
     {
       "path": ".cac/hooks/lib/advise-dedup.mjs",
-      "sha256": "c3b91d34672dc7b15889dfd2afb7eca6528f7f6849b8dc33f37852aded64e31d",
-      "bytes": 1512
+      "sha256": "8ecf9f36f9b7819265b409f25c15a2a0773f6b69815fd3759a78b45edc2c50b8",
+      "bytes": 1425
     },
     {
       "path": ".cac/hooks/lib/gatelog.mjs",
@@ -180,8 +180,8 @@
     },
     {
       "path": ".cac/hooks/lib/io.mjs",
-      "sha256": "fc9217213d7efa710f3356e424f4d6851d66fac2ac5e52afb11465df43749ad7",
-      "bytes": 18045
+      "sha256": "b500ab249cd3f9c1e5efb70dbfdb0c8d30f477e7b59c57b3a0d754e0b0c2234a",
+      "bytes": 20142
     },
     {
       "path": ".cac/hooks/lib/readable-refresh.mjs",
@@ -195,13 +195,13 @@
     },
     {
       "path": ".cac/hooks/mark-review-needed.mjs",
-      "sha256": "6d3842afccc6e74be53747926b72bd611e910dbf2a23d00287c1281b21579a38",
-      "bytes": 4426
+      "sha256": "ab1ddf565bc01918145c1196e9894d886a8678a8927689520bed17b266055494",
+      "bytes": 4541
     },
     {
       "path": ".cac/hooks/no-direct-code-guard.mjs",
-      "sha256": "da5c5229ad4a7aa7ebb04ca7cf231bcb58ed019a80f4ebad32896af927918445",
-      "bytes": 3179
+      "sha256": "2b15326a9efcd98c691d170960451a3d60852338ae95fce2d32b4ec1a284eee4",
+      "bytes": 3204
     },
     {
       "path": ".cac/hooks/postcompact-reinject.mjs",
@@ -215,8 +215,8 @@
     },
     {
       "path": ".cac/hooks/precompact-gate.mjs",
-      "sha256": "b9892eb308bd788b2fa8a92209a49fca508fc13360724ec93a736e93b85889d9",
-      "bytes": 2749
+      "sha256": "7a2425e5f6fa9406e0c6b33505f0c24b6dcdd2981b0c94613d59ce46d7c92ff5",
+      "bytes": 2698
     },
     {
       "path": ".cac/hooks/record-authorship.mjs",
@@ -230,8 +230,8 @@
     },
     {
       "path": ".cac/hooks/secret-exfil-guard.mjs",
-      "sha256": "46c8c664ae98963eb43adf5c910ae7edddbef1ef67843d86024884e9beba267f",
-      "bytes": 36091
+      "sha256": "7461ea08942932b718ea274fa284ec62efd15aea21cbbea362137d09150ad58d",
+      "bytes": 97324
     },
     {
       "path": ".cac/hooks/session-start.mjs",
@@ -245,13 +245,13 @@
     },
     {
       "path": ".cac/hooks/stop-gate.mjs",
-      "sha256": "b6c879189d8e153b3d0a38f680c9de8ae5344ce67f93037d38507b63e17cdad2",
-      "bytes": 5641
+      "sha256": "a964cc93c87ededc27c6036b37f0010c42b8ba2304ba528f9b4d5e4a563d2c52",
+      "bytes": 5592
     },
     {
       "path": ".cac/hooks/subagent-bookkeeping.mjs",
-      "sha256": "20aeb7fb7992dcbfdd2831a4d62821eed228a40438987928107c61b1a1892289",
-      "bytes": 7128
+      "sha256": "88a8eff38a9859dd03a66b7023133e23826c3a116d917b8916a07a3ab937a693",
+      "bytes": 7073
     },
     {
       "path": ".cac/hooks/tdd-gate.mjs",
@@ -260,8 +260,8 @@
     },
     {
       "path": ".cac/hooks/three-file-sync-gate.mjs",
-      "sha256": "a283dfec68d32b7e0b9991c836c5626c3bd19c3d5e5957b768854a3a9ed09be1",
-      "bytes": 7532
+      "sha256": "4d5a0b1436f4c18dda8f969427757799355154caf82443e1f28ed4880acfdbf1",
+      "bytes": 7483
     },
     {
       "path": ".cac/rules/AGENTS.md",
@@ -315,8 +315,8 @@
     },
     {
       "path": ".cac/scripts/doctor.mjs",
-      "sha256": "ae0d7b10e9988c1cdbf124674ba724fd93d3441142d00b985d2ac59a70cc9e66",
-      "bytes": 25447
+      "sha256": "08ff06669db41754abd6c6338d0e4d5c8cabf82b5ff93b37b182a2c9ca8e5c47",
+      "bytes": 31042
     },
     {
       "path": ".cac/scripts/gate-audit.mjs",

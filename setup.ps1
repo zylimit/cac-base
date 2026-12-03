@@ -5,6 +5,7 @@
 #   pwsh -File .\setup.ps1 D:\proj -DryRun
 #   pwsh -File .\setup.ps1 -Target D:\proj -WithHarness -WithTests
 #   pwsh -File .\setup.ps1 install -Target D:\proj
+#   pwsh -File .\setup.ps1 doctor -SourceCheck
 #   pwsh -File .\setup.ps1 -Uninstall -Target D:\proj
 [CmdletBinding()]
 param(
@@ -17,6 +18,7 @@ param(
   [switch]$WithHarness,
   [switch]$Force,
   [switch]$Uninstall,
+  [switch]$SourceCheck,
   [ValidateSet('', 'string', 'exec')]
   [string]$HookForm = '',
   [switch]$Json,
@@ -28,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 
 function Exit-Usage([string]$Message) {
   [Console]::Error.WriteLine("setup: $Message")
-  [Console]::Error.WriteLine('Usage: pwsh -File .\setup.ps1 [install|upgrade|uninstall|doctor|release] [-Target <dir> | <dir>] [-Out <path>] [-DryRun] [-WithTests] [-WithHarness] [-Force] [-Uninstall] [-HookForm string|exec]')
+  [Console]::Error.WriteLine('Usage: pwsh -File .\setup.ps1 [install|upgrade|uninstall|doctor|release] [-Target <dir> | <dir>] [-Out <path>] [-DryRun] [-WithTests] [-WithHarness] [-Force] [-Uninstall] [-SourceCheck] [-HookForm string|exec] [-Json]')
   exit 2
 }
 
@@ -38,9 +40,68 @@ $CommonTypoSubcommands = @(
   'lint', 'audit', 'status', 'init', 'update', 'remove', 'clean', 'version'
 )
 $AllowedForwardFlags = @(
-  '--dry-run', '--with-tests', '--with-harness', '--force', '--uninstall',
+  '--dry-run', '--with-tests', '--with-harness', '--force', '--uninstall', '--source-check',
   '--write', '--check', '--leak', '--json', '--strict-syntax', '-h', '--help'
 )
+
+# Intercept raw CLI tokens before relying solely on PowerShell's native -File binder,
+# which otherwise binds unknown double-dash typos (e.g. --dryrun) or wrong-case flags (--Dry-Run)
+# to switch parameters (-DryRun) instead of failing fast with exit 2.
+$selfScriptName = ([string]$PSCommandPath -split '[\\/]')[-1]
+$rawCli = [Environment]::GetCommandLineArgs()
+$rawStartIdx = -1
+$sawFileFlag = $false
+for ($idx = 0; $idx -lt $rawCli.Length; $idx++) {
+  if ($rawCli[$idx] -imatch '^[-/](?:f|file)$' -and ($idx + 1) -lt $rawCli.Length) {
+    $sawFileFlag = $true
+    $candName = ([string]$rawCli[$idx + 1] -split '[\\/]')[-1]
+    if ($candName -ieq $selfScriptName) {
+      $rawStartIdx = $idx + 2
+    }
+    break
+  }
+}
+if (-not $sawFileFlag -and $rawStartIdx -lt 0 -and $selfScriptName) {
+  for ($idx = 1; $idx -lt $rawCli.Length; $idx++) {
+    if ($rawCli[$idx] -imatch '^[-/](?:c|command|encodedcommand|ec)$') {
+      break
+    }
+    $candName = ([string]$rawCli[$idx] -split '[\\/]')[-1]
+    if ($candName -ieq $selfScriptName) {
+      $rawStartIdx = $idx + 1
+      break
+    }
+  }
+}
+if ($rawStartIdx -ge 0 -and $rawStartIdx -lt $rawCli.Length) {
+  for ($ri = $rawStartIdx; $ri -lt $rawCli.Length; $ri++) {
+    $ra = [string]$rawCli[$ri]
+    if ($ra -eq '--') {
+      break
+    }
+    if ($ra -imatch '^-(?:Target|HookForm|Out)$') {
+      if (($ri + 1) -lt $rawCli.Length -and -not ([string]$rawCli[$ri + 1]).StartsWith('-')) {
+        $ri++
+      }
+      continue
+    }
+    if ($ra -cmatch '^--(target|hook-form|out)$') {
+      if (($ri + 1) -ge $rawCli.Length -or ([string]$rawCli[$ri + 1]).StartsWith('-')) {
+        Exit-Usage "option $ra requires a value"
+      }
+      $ri++
+      continue
+    }
+    if ($ra -cmatch '^--(target|hook-form|out)=$') {
+      Exit-Usage "$ra requires a non-empty value"
+    }
+    if ($ra.StartsWith('--')) {
+      if (-not ($AllowedForwardFlags -ccontains $ra) -and -not ($ra -cmatch '^--(target|hook-form|out)=.+')) {
+        Exit-Usage "unknown option: $ra"
+      }
+    }
+  }
+}
 
 $forwardArgs = New-Object System.Collections.Generic.List[string]
 $resolvedCmd = ''
@@ -49,7 +110,7 @@ $resolvedTarget = $Target
 # Inspect $Command: could be empty, a subcommand, a POSIX flag (e.g. --dry-run / --help), or a positional target path!
 if ($Command -ne '') {
   if ($KnownCommands -contains $Command) {
-    $resolvedCmd = $Command
+    $resolvedCmd = $Command.ToLowerInvariant()
   }
   elseif ($Command.StartsWith('-')) {
     $ExtraArgs = @($Command) + $ExtraArgs
@@ -68,21 +129,21 @@ if ($Command -ne '') {
 # Validate and collect any remaining arguments (POSIX long flags or subcommand positionals like release <version>)
 for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
   $arg = $ExtraArgs[$i]
-  if ($AllowedForwardFlags -contains $arg) {
+  if ($AllowedForwardFlags -ccontains $arg) {
     [void]$forwardArgs.Add($arg)
     continue
   }
-  if ($arg -eq '--target' -or $arg -eq '--hook-form' -or $arg -eq '--out') {
+  if ($arg -ceq '--target' -or $arg -ceq '--hook-form' -or $arg -ceq '--out') {
     if (($i + 1) -ge $ExtraArgs.Count -or $ExtraArgs[$i + 1].StartsWith('-')) {
       Exit-Usage "option $arg requires a value"
     }
     $val = $ExtraArgs[$i + 1]
     $i++
-    if ($arg -eq '--target') {
+    if ($arg -ceq '--target') {
       if ($resolvedTarget -ne '') { Exit-Usage "duplicate target specified ($resolvedTarget vs $val)" }
       $resolvedTarget = $val
     }
-    elseif ($arg -eq '--hook-form') {
+    elseif ($arg -ceq '--hook-form') {
       if ($val -ne 'string' -and $val -ne 'exec') { Exit-Usage "--hook-form expects 'string' or 'exec' (got: $val)" }
       $HookForm = $val
     }
@@ -116,7 +177,7 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
     Exit-Usage "unknown option: $arg"
   }
   if ($resolvedCmd -eq '' -and ($KnownCommands -contains $arg)) {
-    $resolvedCmd = $arg
+    $resolvedCmd = $arg.ToLowerInvariant()
     continue
   }
   if ($resolvedCmd -eq 'release') {
@@ -166,11 +227,12 @@ if ($resolvedTarget -ne '') {
   [void]$cliArgs.Add('--target')
   [void]$cliArgs.Add($resolvedTarget)
 }
-if ($DryRun -and -not ($forwardArgs -contains '--dry-run')) { [void]$cliArgs.Add('--dry-run') }
-if ($WithTests -and -not ($forwardArgs -contains '--with-tests')) { [void]$cliArgs.Add('--with-tests') }
-if ($WithHarness -and -not ($forwardArgs -contains '--with-harness')) { [void]$cliArgs.Add('--with-harness') }
-if ($Force -and -not ($forwardArgs -contains '--force')) { [void]$cliArgs.Add('--force') }
-if ($Json -and -not ($forwardArgs -contains '--json')) { [void]$cliArgs.Add('--json') }
+if ($DryRun -and -not ($forwardArgs -ccontains '--dry-run')) { [void]$cliArgs.Add('--dry-run') }
+if ($WithTests -and -not ($forwardArgs -ccontains '--with-tests')) { [void]$cliArgs.Add('--with-tests') }
+if ($WithHarness -and -not ($forwardArgs -ccontains '--with-harness')) { [void]$cliArgs.Add('--with-harness') }
+if ($Force -and -not ($forwardArgs -ccontains '--force')) { [void]$cliArgs.Add('--force') }
+if ($SourceCheck -and -not ($forwardArgs -ccontains '--source-check')) { [void]$cliArgs.Add('--source-check') }
+if ($Json -and -not ($forwardArgs -ccontains '--json')) { [void]$cliArgs.Add('--json') }
 if ($HookForm -ne '') {
   [void]$cliArgs.Add('--hook-form')
   [void]$cliArgs.Add($HookForm)
@@ -183,6 +245,6 @@ foreach ($fa in $forwardArgs) {
   [void]$cliArgs.Add($fa)
 }
 
-$entryScript = Join-Path $PSScriptRoot 'scripts\cac-base.mjs'
+$entryScript = Join-Path (Join-Path $PSScriptRoot 'scripts') 'cac-base.mjs'
 & node $entryScript @cliArgs
 exit $LASTEXITCODE

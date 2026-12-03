@@ -1,9 +1,8 @@
 // advise-dedup.mjs — advise 档提醒去重：同一签名在 ADVISE_REPEAT_MS（1h）内只提醒一次。
 // 读写异常一律视为未提醒（宁可多说一次，绝不因状态损坏而永久静默）；block 档不走去重。
 import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { readTextFile } from './io.mjs';
+import { readTextFile, writeFileAtomic } from './io.mjs';
 
 export const ADVISE_REPEAT_MS = 60 * 60 * 1000;
 
@@ -28,8 +27,7 @@ export function recentlyAdvised(markerPath, sig, repeatMs = ADVISE_REPEAT_MS) {
 
 export function recordAdvised(markerPath, sig) {
   try {
-    fs.mkdirSync(path.dirname(markerPath), { recursive: true });
-    fs.writeFileSync(markerPath, `sig=${sig}\nts=${Date.now()}\n`, 'utf8');
+    writeFileAtomic(markerPath, `sig=${sig}\nts=${Date.now()}\n`);
   } catch (_e) { /* 写失败下次再提醒 */ }
 }
 

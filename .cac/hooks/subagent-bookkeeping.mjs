@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
-  projectDir, readStdinJson, readTextFile, subagentIdOf, block, context, emit, gateModeOf, runFailOpen,
+  projectDir, readStdinJson, readTextFile, subagentIdOf, block, context, emit, gateModeOf, runFailOpen, writeFileAtomic,
 } from './lib/io.mjs';
 import { gateLog } from './lib/gatelog.mjs';
 
@@ -59,10 +59,9 @@ function markRemindedOnce(root, ev, role) {
   const prior = (readTextFile(seenFile).text || '').replace(/\r/g, '').split('\n').filter(Boolean);
   if (prior.includes(key)) return false;
   try {
-    fs.mkdirSync(path.dirname(seenFile), { recursive: true });
     prior.push(key);
     const trimmed = prior.length > 50 ? prior.slice(-50) : prior;
-    fs.writeFileSync(seenFile, trimmed.join('\n') + '\n', 'utf8');
+    writeFileAtomic(seenFile, trimmed.join('\n') + '\n');
   } catch (_e) { /* 写失败最多多提醒一次 */ }
   return true;
 }

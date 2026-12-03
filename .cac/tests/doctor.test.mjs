@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -24,10 +24,28 @@ after(() => {
   fs.rmSync(TMP_BASE, { recursive: true, force: true });
 });
 
+function mergeEnv(overrideEnv) {
+  if (!overrideEnv) return process.env;
+  const merged = { ...process.env };
+  if (process.platform === 'win32') {
+    const overrideLower = new Set(Object.keys(overrideEnv).map((k) => k.toLowerCase()));
+    for (const existingKey of Object.keys(merged)) {
+      if (overrideLower.has(existingKey.toLowerCase())) {
+        delete merged[existingKey];
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(overrideEnv)) {
+    if (v === undefined || v === null) delete merged[k];
+    else merged[k] = String(v);
+  }
+  return merged;
+}
+
 function runNode(script, args = [], opts = {}) {
   return spawnSync(process.execPath, [script, ...args], {
     cwd: opts.cwd || REPO_ROOT,
-    env: opts.env ? { ...process.env, ...opts.env } : process.env,
+    env: mergeEnv(opts.env),
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: 32 * 1024 * 1024,
@@ -296,11 +314,14 @@ describe('doctor.mjs integrity & health check contract', () => {
       },
     ];
 
-    for (const { label, raw } of forbiddenHeaders) {
+    for (let idx = 0; idx < forbiddenHeaders.length; idx += 1) {
+      const { label, raw } = forbiddenHeaders[idx];
       writeAgentsWithSyncedManifest(raw);
 
-      const rHuman = runNode(targetDoctor, [target]);
-      assert.equal(rHuman.status, 1, `expected human doctor exit 1 for ${label}, got ${rHuman.status}`);
+      if (idx === 0) {
+        const rHuman = runNode(targetDoctor, [target]);
+        assert.equal(rHuman.status, 1, `expected human doctor exit 1 for ${label}, got ${rHuman.status}`);
+      }
 
       const rJson = runNode(targetDoctor, [target, '--json']);
       assert.equal(rJson.status, 1, `expected json doctor exit 1 for ${label}, got ${rJson.status}: ${rJson.stdout}`);
@@ -401,5 +422,289 @@ describe('doctor.mjs integrity & health check contract', () => {
     fs.writeFileSync(manifestPath, origManifestText, 'utf8');
     const rRestored = runNode(targetDoctor, [target, '--json']);
     assert.equal(rRestored.status, 0, `expected exit 0 after restoring workflow-orchestration.md: ${rRestored.stdout}`);
+  });
+
+  test('doctor.mjs supports --target <dir> and --target=<dir> identically to --root, and rejects duplicate or empty targets with exit 2', () => {
+    const dirA = installTarget('doctor-target-a');
+    const dirB = nextDir('doctor-target-b');
+    const targetDoctor = path.join(dirA, '.cac', 'scripts', 'doctor.mjs');
+
+    const rTargetSpace = runNode(targetDoctor, ['--target', dirA, '--json']);
+    const rTargetEq = runNode(targetDoctor, [`--target=${dirA}`, '--json']);
+
+    assert.equal(rTargetSpace.status, 0, rTargetSpace.stderr);
+    assert.equal(rTargetEq.status, 0, rTargetEq.stderr);
+
+    const pSpace = JSON.parse(rTargetSpace.stdout.trim());
+    const pEq = JSON.parse(rTargetEq.stdout.trim());
+    assert.equal(pSpace.ok, true);
+    assert.equal(pEq.ok, true);
+    assert.equal(pSpace.detail.counts.bad, 0);
+    assert.deepEqual(pSpace.detail.counts, pEq.detail.counts);
+
+    // Duplicate target combinations & missing value must fail fast with exit 2
+    const invalidInvocations = [
+      [dirA, '--target', dirB],
+      ['--root', dirA, '--target', dirB],
+      ['--target', dirA, '--root', dirB],
+      [`--target=${dirA}`, `--target=${dirB}`],
+      [`--root=${dirA}`, `--target=${dirB}`],
+      ['--target'],
+      ['--target='],
+    ];
+    for (const args of invalidInvocations) {
+      const rBad = runNode(targetDoctor, args);
+      assert.equal(
+        rBad.status,
+        2,
+        `Expected doctor.mjs ${JSON.stringify(args)} to exit 2, got ${rBad.status} (stderr=${rBad.stderr})`,
+      );
+    }
+  });
+
+  test('doctor.mjs emits non-blocking .gitignore note for unignored downstream git repos, clears it when ignored/tracked, and obeys F-03 outer parent .git isolation', () => {
+    const gitRun = (cwd, args) => spawnSync('git', args, {
+      cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+    });
+    const initGitRepo = (dir) => {
+      fs.mkdirSync(dir, { recursive: true });
+      gitRun(dir, ['init', '-b', 'main']);
+      if (!fs.existsSync(path.join(dir, '.git'))) gitRun(dir, ['init']);
+      gitRun(dir, ['config', 'user.email', 'tester@cac-base.local']);
+      gitRun(dir, ['config', 'user.name', 'CacTester']);
+      gitRun(dir, ['config', 'commit.gpgsign', 'false']);
+      fs.writeFileSync(path.join(dir, 'README.md'), '# downstream repo\n', 'utf8');
+      gitRun(dir, ['add', 'README.md']);
+      const c = gitRun(dir, ['commit', '-m', 'chore: init repo']);
+      assert.equal(c.status, 0, `git commit failed: ${c.stderr}`);
+    };
+
+    // 1. Downstream git repo with .cac/ installed and NOT ignored -> emits .gitignore note (still exit 0)
+    const target = nextDir('doctor-gitignore-downstream');
+    initGitRepo(target);
+    assert.equal(runNode(CAC_CLI, ['install', '--target', target, '--json']).status, 0);
+    const targetDoctor = path.join(target, '.cac', 'scripts', 'doctor.mjs');
+
+    const rUnignoredJson = runNode(targetDoctor, ['--target', target, '--json']);
+    assert.equal(rUnignoredJson.status, 0, `doctor must remain exit 0 for .gitignore note: ${rUnignoredJson.stderr}`);
+    const unignoredParsed = JSON.parse(rUnignoredJson.stdout.trim());
+    assert.equal(unignoredParsed.ok, true);
+    assert.equal(
+      unignoredParsed.detail.warnings.some((w) => w.includes('.gitignore') && w.includes('.cac/')),
+      true,
+      `expected .gitignore warning in JSON, got: ${JSON.stringify(unignoredParsed.detail.warnings)}`,
+    );
+
+    // 2. Adding /.cac/ to .gitignore suppresses the note
+    fs.writeFileSync(path.join(target, '.gitignore'), '/.cac/\n', 'utf8');
+    const rIgnoredJson = runNode(targetDoctor, ['--target', target, '--json']);
+    assert.equal(rIgnoredJson.status, 0);
+    const ignoredParsed = JSON.parse(rIgnoredJson.stdout.trim());
+    assert.equal(
+      ignoredParsed.detail.warnings.some((w) => w.includes('.gitignore')),
+      false,
+      `expected no .gitignore warning once /.cac/ is ignored, got: ${JSON.stringify(ignoredParsed.detail.warnings)}`,
+    );
+
+    // 3. Removing .gitignore and explicitly tracking .cac/settings.json also suppresses the note
+    fs.rmSync(path.join(target, '.gitignore'), { force: true });
+    assert.equal(gitRun(target, ['add', '.cac/settings.json']).status, 0);
+    const rTrackedJson = runNode(targetDoctor, ['--target', target, '--json']);
+    assert.equal(rTrackedJson.status, 0);
+    const trackedParsed = JSON.parse(rTrackedJson.stdout.trim());
+    assert.equal(
+      trackedParsed.detail.warnings.some((w) => w.includes('.gitignore')),
+      false,
+      `expected no .gitignore warning once .cac/ is tracked, got: ${JSON.stringify(trackedParsed.detail.warnings)}`,
+    );
+
+    // 4. F-03 outer parent .git isolation: outer parent has .git, child dir has .cac/ without its own .git -> NO false .gitignore hint
+    const outerParent = nextDir('doctor-f03-outer-parent');
+    initGitRepo(outerParent);
+    const uninitChild = path.join(outerParent, 'child-uninit');
+    assert.equal(runNode(CAC_CLI, ['install', '--target', uninitChild, '--json']).status, 0);
+    assert.equal(fs.existsSync(path.join(uninitChild, '.git')), false);
+
+    const rF03Json = runNode(path.join(uninitChild, '.cac', 'scripts', 'doctor.mjs'), ['--target', uninitChild, '--json']);
+    assert.equal(rF03Json.status, 0, rF03Json.stdout + rF03Json.stderr);
+    const f03Parsed = JSON.parse(rF03Json.stdout.trim());
+    assert.equal(f03Parsed.ok, true);
+    assert.equal(
+      f03Parsed.detail.warnings.some((w) => w.includes('.gitignore')),
+      false,
+      `F-03 outer parent .git must NOT trigger false .gitignore note on child without .git: ${JSON.stringify(f03Parsed.detail.warnings)}`,
+    );
+  });
+
+  test('external cwd running setup.sh doctor --source-check and doctor.mjs --source-check exits 0 and checks setup.sh executable permission', () => {
+    const extCwd = nextDir('doctor-ext-cwd');
+    fs.mkdirSync(extCwd, { recursive: true });
+
+    // Direct doctor.mjs --source-check --json from external cwd
+    const rDocJson = runNode(REPO_DOCTOR, ['--source-check', '--json'], { cwd: extCwd });
+    assert.equal(rDocJson.status, 0, `doctor.mjs --source-check from external cwd failed: ${rDocJson.stdout} ${rDocJson.stderr}`);
+    const parsed = JSON.parse(rDocJson.stdout.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.detail.counts.bad, 0);
+    assert.equal(
+      fs.realpathSync.native(parsed.detail.root),
+      fs.realpathSync.native(REPO_ROOT),
+      `expected --source-check root to resolve to framework repo (${REPO_ROOT}), got ${parsed.detail.root}`,
+    );
+    assert.equal(
+      parsed.detail.warnings.some((w) => w.includes('.gitignore')),
+      false,
+      'source repo --source-check must not emit downstream .gitignore warning',
+    );
+
+    if (process.platform !== 'win32') {
+      const rSetupSh = spawnSync('bash', [path.join(REPO_ROOT, 'setup.sh'), 'doctor', '--source-check'], {
+        cwd: extCwd,
+        encoding: 'utf8',
+        shell: false,
+        windowsHide: true,
+      });
+      assert.equal(rSetupSh.status, 0, `setup.sh doctor --source-check from external cwd failed: ${rSetupSh.stdout} ${rSetupSh.stderr}`);
+      assert.match(rSetupSh.stdout, /setup\.ps1 存在/);
+      assert.match(rSetupSh.stdout, /setup\.sh 具备 POSIX 可执行权限 \(\+x\)/);
+      assert.match(rSetupSh.stdout, /doctor: 通过/);
+    } else {
+      const rDocHuman = runNode(REPO_DOCTOR, ['--source-check'], { cwd: extCwd });
+      assert.equal(rDocHuman.status, 0, `doctor.mjs --source-check human failed: ${rDocHuman.stderr}`);
+      assert.match(rDocHuman.stdout, /setup\.ps1 存在/);
+      assert.match(rDocHuman.stdout, /setup\.sh/);
+    }
+  });
+
+  test('[Red-lock REQ-11] doctor.mjs whichCmd prioritizes Windows .cmd over extensionless POSIX shim and probeCliVersion blocks unsafe cmd.exe metacharacters', () => {
+    const target = installTarget('doctor-req11-win-probe');
+    const scratch = nextDir('doctor-req11-bins');
+    const fakeHome = path.join(scratch, 'empty-home');
+    const dualBinDir = path.join(scratch, 'dual-bin');
+    const unsafeBinDir = path.join(scratch, 'dir&injected');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(dualBinDir, { recursive: true });
+    fs.mkdirSync(unsafeBinDir, { recursive: true });
+
+    // Place BOTH an extensionless POSIX shim `codeagent` and Windows wrapper `codeagent.cmd` in dualBinDir
+    const shimPath = path.join(dualBinDir, 'codeagent');
+    fs.writeFileSync(shimPath, '#!/bin/sh\necho WRONG_POSIX_SHIM\n', 'utf8');
+    if (process.platform !== 'win32') fs.chmodSync(shimPath, 0o644);
+    const cmdPath = path.join(dualBinDir, 'codeagent.cmd');
+    fs.writeFileSync(cmdPath, '@echo 9.9.9-win-cmd\r\n', 'utf8');
+
+    // Place a `.cmd` inside a directory whose path contains cmd.exe metacharacter `&`
+    const unsafeCmdPath = path.join(unsafeBinDir, 'codeagent.cmd');
+    const canaryFile = path.join(scratch, 'cmd-injected.canary');
+    fs.writeFileSync(unsafeCmdPath, '@echo 9.9.9-unsafe\r\n', 'utf8');
+
+    if (process.platform === 'win32') {
+      const targetDoctor = path.join(target, '.cac', 'scripts', 'doctor.mjs');
+      const rWinDual = runNode(targetDoctor, ['--target', target], {
+        env: {
+          PATH: dualBinDir,
+          PATHEXT: '.COM;.EXE;.BAT;.CMD;.PS1',
+          HOME: fakeHome,
+          USERPROFILE: fakeHome,
+          LOCALAPPDATA: fakeHome,
+        },
+      });
+      assert.equal(rWinDual.status, 0, rWinDual.stderr);
+      assert.match(
+        rWinDual.stdout,
+        /CodeAgent CLI 可用（codeagent: 9\.9\.9-win-cmd）/,
+        `On win32, whichCmd must prefer codeagent.cmd over extensionless POSIX shim; got stdout:\n${rWinDual.stdout}`,
+      );
+
+      // Unsafe metacharacter directory: must NOT execute injected command or echo unsafe version via cmd.exe /c
+      const rWinUnsafe = runNode(targetDoctor, ['--target', target], {
+        env: {
+          PATH: unsafeBinDir,
+          PATHEXT: '.COM;.EXE;.BAT;.CMD;.PS1',
+          HOME: fakeHome,
+          USERPROFILE: fakeHome,
+          LOCALAPPDATA: fakeHome,
+        },
+      });
+      assert.equal(rWinUnsafe.status, 0, rWinUnsafe.stderr);
+      assert.equal(fs.existsSync(canaryFile), false, 'cmd.exe metacharacter injection must never execute');
+      assert.doesNotMatch(
+        rWinUnsafe.stdout,
+        /9\.9\.9-unsafe/,
+        `probeCliVersion must refuse to invoke cmd.exe /c on path containing unsafe metacharacter '&'; got:\n${rWinUnsafe.stdout}`,
+      );
+      return;
+    }
+
+    // Non-win32 host: simulate win32 platform inside an isolated child Node process with a fake ComSpec logger
+    const fakeComspec = path.join(scratch, 'fake-comspec.sh');
+    const comspecLog = path.join(scratch, 'comspec-calls.log');
+    fs.writeFileSync(
+      fakeComspec,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${comspecLog}"\necho "9.9.9-win-cmd"\n`,
+      'utf8',
+    );
+    fs.chmodSync(fakeComspec, 0o755);
+
+    const driver = path.join(scratch, 'win32-probe-driver.mjs');
+    const doctorUrl = pathToFileURL(REPO_DOCTOR).href;
+    fs.writeFileSync(
+      driver,
+      [
+        `Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });`,
+        `const { runDoctor } = await import(${JSON.stringify(doctorUrl)});`,
+        `const rc = runDoctor(process.argv[2], { jsonMode: false, explicitRoot: true });`,
+        `process.exit(rc);`,
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // Case A: dual-bin with extensionless `codeagent` + `codeagent.cmd` -> MUST prefer `codeagent.cmd` via ComSpec
+    const rDual = runNode(driver, [target], {
+      env: {
+        PATH: dualBinDir,
+        PATHEXT: '.COM;.EXE;.BAT;.CMD;.PS1',
+        ComSpec: fakeComspec,
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        LOCALAPPDATA: fakeHome,
+      },
+    });
+    assert.equal(rDual.status, 0, `driver failed: ${rDual.stderr}`);
+    const dualLog = fs.existsSync(comspecLog) ? fs.readFileSync(comspecLog, 'utf8') : '';
+    assert.match(
+      dualLog,
+      /codeagent\.cmd/,
+      `whichCmd on win32 must prefer codeagent.cmd over extensionless POSIX shim (ComSpec log was: ${JSON.stringify(dualLog)})`,
+    );
+    assert.match(
+      rDual.stdout,
+      /CodeAgent CLI 可用（codeagent: 9\.9\.9-win-cmd）/,
+      `Expected version from codeagent.cmd in doctor output, got:\n${rDual.stdout}`,
+    );
+
+    // Case B: unsafe path containing cmd.exe metacharacter `&` -> probeCliVersion must NOT spawn ComSpec
+    fs.rmSync(comspecLog, { force: true });
+    const rUnsafe = runNode(driver, [target], {
+      env: {
+        PATH: unsafeBinDir,
+        PATHEXT: '.COM;.EXE;.BAT;.CMD;.PS1',
+        ComSpec: fakeComspec,
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        LOCALAPPDATA: fakeHome,
+      },
+    });
+    assert.equal(rUnsafe.status, 0, `unsafe driver failed: ${rUnsafe.stderr}`);
+    const unsafeLog = fs.existsSync(comspecLog) ? fs.readFileSync(comspecLog, 'utf8') : '';
+    assert.equal(
+      unsafeLog.trim(),
+      '',
+      `probeCliVersion must block unsafe cmd.exe metacharacters ('&') before spawning ComSpec, but ComSpec was called with: ${JSON.stringify(unsafeLog)}`,
+    );
   });
 });

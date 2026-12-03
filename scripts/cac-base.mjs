@@ -59,6 +59,7 @@ const KNOWN_BOOLEAN_FLAGS = new Set([
   'with-harness',
   'force',
   'uninstall',
+  'source-check',
   'write',
   'check',
   'leak',
@@ -80,7 +81,7 @@ function usageText() {
     '用法:',
     '  node scripts/cac-base.mjs [install|upgrade] [--target <dir> | <dir>] [--dry-run] [--with-tests] [--with-harness] [--force] [--hook-form string|exec] [--json]',
     '  node scripts/cac-base.mjs uninstall [--target <dir> | <dir>] [--force] [--dry-run] [--json]',
-    '  node scripts/cac-base.mjs doctor [--target <dir> | <dir>] [--json]',
+    '  node scripts/cac-base.mjs doctor [--target <dir> | <dir>] [--source-check] [--json]',
     '  node scripts/cac-base.mjs manifest (--write | --check | --leak)',
     '  node scripts/cac-base.mjs pack-check [--strict-syntax]',
     '  node scripts/cac-base.mjs release <version> [--out <path>]',
@@ -185,6 +186,42 @@ function resolveTargetArg(kv, positional, cmdName) {
   return kv.target || positional[0] || '.';
 }
 
+function normDirKey(p) {
+  if (!p) return '';
+  let abs = path.resolve(String(p));
+  try {
+    abs = fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs);
+  } catch {
+    try { abs = fs.realpathSync(abs); } catch { /* keep abs */ }
+  }
+  const posix = toPosix(abs).replace(/\/+$/, '') || '/';
+  return process.platform === 'win32' ? posix.toLowerCase() : posix;
+}
+
+function shouldAdviseGitignore(targetDir) {
+  if (!targetDir || !fs.existsSync(targetDir)) return false;
+  if (normDirKey(targetDir) === normDirKey(FRAMEWORK_ROOT)) return false;
+  if (
+    fs.existsSync(path.join(targetDir, 'scripts', 'cac-base.mjs')) &&
+    fs.existsSync(path.join(targetDir, 'setup.ps1'))
+  ) {
+    return false;
+  }
+  const gitOpts = { cwd: targetDir, shell: false, windowsHide: true, encoding: 'utf8', timeout: 5000 };
+  const rev = spawnSync('git', ['-c', 'core.quotePath=false', 'rev-parse', '--show-toplevel'], gitOpts);
+  if (rev.error || rev.status !== 0) return false;
+  const topLevel = String(rev.stdout || '').trim();
+  if (!topLevel) return false;
+  const ownRepo = normDirKey(topLevel) === normDirKey(targetDir) || fs.existsSync(path.join(targetDir, '.git'));
+  const trackedSubdir = !ownRepo && spawnSync('git', ['ls-files', '--error-unmatch', '.'], gitOpts).status === 0;
+  if (!ownRepo && !trackedSubdir) return false;
+  if (spawnSync('git', ['check-ignore', '-q', '.cac'], gitOpts).status === 0) return false;
+  if (spawnSync('git', ['check-ignore', '-q', '.cac/settings.json'], gitOpts).status === 0) return false;
+  const tracked = spawnSync('git', ['ls-files', '.cac'], gitOpts);
+  if (tracked.status === 0 && String(tracked.stdout || '').trim().length > 0) return false;
+  return true;
+}
+
 function printInstallReport(res, cmd, jsonMode) {
   if (jsonMode) {
     process.stdout.write(
@@ -226,6 +263,10 @@ function printInstallReport(res, cmd, jsonMode) {
     for (const c of res.conflicts) {
       process.stderr.write(`  - ${c} -> ${c}.cac-base-new\n`);
     }
+  }
+
+  if (shouldAdviseGitignore(res.target)) {
+    process.stderr.write('setup: 提示：当前 Git 仓库尚未忽略或跟踪 .cac/，建议在 .gitignore 中添加 /.cac/（或显式提交受管配置）\n');
   }
 
   process.stdout.write(
@@ -340,7 +381,7 @@ function handlePackCheck(flags) {
     bad.push({ step: 'doctor', code: 3, summary: 'missing .cac/scripts/doctor.mjs' });
     steps.push({ step: 'doctor', ok: false, code: 3 });
   } else {
-    const dr = runNodeSubprocess(doctorScript, ['--json', FRAMEWORK_ROOT], FRAMEWORK_ROOT);
+    const dr = runNodeSubprocess(doctorScript, ['--json', '--source-check', FRAMEWORK_ROOT], FRAMEWORK_ROOT);
     if (dr.status !== 0) {
       bad.push({
         step: 'doctor',
@@ -640,7 +681,11 @@ function main() {
     }
 
     case 'doctor': {
-      const target = resolveTargetArg(kv, positional, 'doctor');
+      const sourceCheck = flags.has('source-check');
+      const target =
+        sourceCheck && !kv.target && positional.length === 0
+          ? FRAMEWORK_ROOT
+          : resolveTargetArg(kv, positional, 'doctor');
       const v = validateTargetPath(target);
       if (!v.ok) {
         process.stderr.write(`doctor: ${v.message}\n`);
@@ -654,6 +699,7 @@ function main() {
         process.exit(3);
       }
       const args = [script, target];
+      if (sourceCheck) args.push('--source-check');
       if (flags.has('json')) args.push('--json');
       const r = spawnSync(process.execPath, args, {
         stdio: 'inherit',

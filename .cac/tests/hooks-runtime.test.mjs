@@ -18,7 +18,13 @@ import {
   runNode,
   runHook,
 } from './helpers.mjs';
-import { findCacProjectRoot as findHookCacRoot, sameDir } from '../hooks/lib/io.mjs';
+import {
+  findCacProjectRoot as findHookCacRoot,
+  sameDir,
+  classifyChange,
+  writeFileAtomic,
+} from '../hooks/lib/io.mjs';
+import { recordAdvised, recentlyAdvised, textSig } from '../hooks/lib/advise-dedup.mjs';
 import { findCacProjectRoot as findCoreCacRoot } from '../harness/lib/core.mjs';
 
 function setTier(dir, tier, extraArgs = []) {
@@ -1034,5 +1040,213 @@ test('[Regression MEDIUM-2] findCacProjectRoot and projectDir() resolve symlinke
   } finally {
     cleanupTmp(linkContainer);
     cleanupTmp(outerGit);
+  }
+});
+
+// ============================================================================
+// 12. Multi-host coexistence (.claude/.agents/.cursor) + atomic file writes
+// ============================================================================
+
+test('multi-host coexistence: classifyChange ignores .claude/.agents/.cursor, no-direct-code-guard allows them while blocking src/app.ts, and three-file-sync-gate stays silent', () => {
+  // 1. Unit contract on classifyChange (POSIX & Windows paths, docs & code extensions inside foreign host dirs)
+  const ignoredHostPaths = [
+    '.claude/CLAUDE.md',
+    '.agents/rules/x.md',
+    '.cursor/hooks.json',
+    '.claude\\CLAUDE.md',
+    '.agents\\rules\\x.md',
+    '.cursor\\hooks.json',
+    '.claude/hooks/custom.mjs',
+    '.agents/scripts/helper.ts',
+    '.cursor/lib/check.js',
+  ];
+  for (const p of ignoredHostPaths) {
+    assert.equal(classifyChange(p), 'ignore', `Expected classifyChange(${JSON.stringify(p)}) === 'ignore'`);
+  }
+  assert.equal(classifyChange('src/app.ts'), 'code');
+  assert.equal(classifyChange('.cac/hooks/stop-gate.mjs'), 'code');
+  assert.equal(classifyChange('progress.md'), 'progress');
+
+  // 2. Hook E2E: no-direct-code-guard allows foreign host dirs while still blocking main Agent on src/app.ts
+  const dir = mkTmpRepo({
+    files: {
+      'progress.md': '# Progress\n\n## Pinned\n- Coexist cleanly\n',
+    },
+  });
+  try {
+    const allowedHostTargets = [
+      '.claude/settings.json',
+      '.agents/rules/foo.md',
+      '.cursor/rules/bar.mdc',
+      '.claude/lib/helper.ts',
+      '.agents/src/tool.ts',
+      '.cursor/lib/hook.js',
+      path.join(dir, '.claude', 'settings.json'),
+      '.cursor\\rules\\bar.mdc',
+    ];
+    for (const fp of allowedHostTargets) {
+      const res = runHook('no-direct-code-guard', {
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Write',
+        cwd: dir,
+        tool_input: { file_path: fp },
+      }, { cwd: dir });
+      assert.equal(
+        res.status,
+        0,
+        `no-direct-code-guard must allow foreign host file ${fp} (got status=${res.status}, stderr=${res.stderr})`,
+      );
+    }
+
+    const blockedSrc = runHook('no-direct-code-guard', {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Write',
+      cwd: dir,
+      tool_input: { file_path: 'src/app.ts' },
+    }, { cwd: dir });
+    assert.equal(blockedSrc.status, 2, 'no-direct-code-guard must still block main Agent writing src/app.ts');
+
+    // 3. E2E three-file-sync-gate in strict tier: dirty foreign host files must NOT trigger sync block
+    setTier(dir, 'strict');
+    writeFiles(dir, {
+      '.claude/CLAUDE.md': '# cc-base constitution\n',
+      '.agents/rules/x.md': '# agy-base rule\n',
+      '.cursor/hooks.json': '{}\n',
+      '.claude/hooks/custom.mjs': 'export const ok = 1;\n',
+    });
+    const syncRes = runHook('three-file-sync-gate', {
+      hook_event_name: 'Stop',
+      cwd: dir,
+      stop_hook_active: false,
+    }, { cwd: dir });
+    assert.equal(syncRes.status, 0);
+    assert.notEqual(syncRes.json?.decision, 'block', 'Foreign host directory changes must not trigger three-file-sync-gate block');
+    assert.equal(syncRes.stdout.trim(), '', 'Foreign host directory changes must leave three-file-sync-gate silent');
+  } finally {
+    cleanupTmp(dir);
+  }
+});
+
+test('writeFileAtomic writes and overwrites atomically with zero .tmp residue across direct calls, advise-dedup, stop-gate, and three-file-sync-gate', () => {
+  const scratchDir = mkTmpDir('cac-atomic-io-');
+  const repoDir = mkTmpRepo({
+    files: {
+      'progress.md': '# Progress\n',
+      'src/item.ts': 'export const x = 1;\n',
+    },
+  });
+  try {
+    // 1. Direct writeFileAtomic: create nested dir, write initial content, overwrite longer & shorter UTF-8 content
+    const nestedDir = path.join(scratchDir, 'nested', 'state');
+    const targetFile = path.join(nestedDir, '.state-file');
+    writeFileAtomic(targetFile, 'line1=initial\nline2=中文测试\n');
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), 'line1=initial\nline2=中文测试\n');
+    assert.deepEqual(
+      fs.readdirSync(nestedDir),
+      ['.state-file'],
+      'writeFileAtomic must not leave any .tmp residue after initial write',
+    );
+
+    const longPayload = 'payload=' + 'A'.repeat(4096) + '\n';
+    writeFileAtomic(targetFile, longPayload);
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), longPayload);
+    assert.deepEqual(fs.readdirSync(nestedDir), ['.state-file']);
+
+    const shortPayload = 'short=ok\n';
+    writeFileAtomic(targetFile, shortPayload);
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), shortPayload);
+    assert.deepEqual(
+      fs.readdirSync(nestedDir).filter((n) => n.includes('.tmp')),
+      [],
+      'writeFileAtomic must leave zero .tmp files after overwrite',
+    );
+
+    // 2. advise-dedup recordAdvised + recentlyAdvised
+    const markerFile = path.join(nestedDir, '.advised-marker');
+    const sig = textSig('sig-atomic-check');
+    recordAdvised(markerFile, sig);
+    assert.equal(recentlyAdvised(markerFile, sig), true);
+    assert.deepEqual(
+      fs.readdirSync(nestedDir).filter((n) => n.includes('.tmp')),
+      [],
+      'recordAdvised must leave zero .tmp files',
+    );
+
+    // 3. stop-gate & three-file-sync-gate state/strike/advise files leave zero .tmp residue
+    writeFiles(repoDir, {
+      '.cac/.needs-review': 'src/item.ts\n',
+      'src/item.ts': 'export const x = 2;\n',
+    });
+
+    // Standard (advise) writes .stop-gate-advised & .three-file-sync-advised
+    assert.equal(runHook('stop-gate', { hook_event_name: 'Stop', cwd: repoDir, stop_hook_active: false }, { cwd: repoDir }).status, 0);
+    assert.equal(runHook('three-file-sync-gate', { hook_event_name: 'Stop', cwd: repoDir, stop_hook_active: false }, { cwd: repoDir }).status, 0);
+
+    // Strict (block) writes .stop-gate-strikes & .runtime/three-file-sync-strikes
+    setTier(repoDir, 'strict');
+    assert.equal(runHook('stop-gate', { hook_event_name: 'Stop', cwd: repoDir, stop_hook_active: false }, { cwd: repoDir }).status, 0);
+    assert.equal(runHook('three-file-sync-gate', { hook_event_name: 'Stop', cwd: repoDir, stop_hook_active: false }, { cwd: repoDir }).status, 0);
+
+    for (const checkDir of [path.join(repoDir, '.cac'), path.join(repoDir, '.cac', '.runtime')]) {
+      if (!fs.existsSync(checkDir)) continue;
+      const leftovers = fs.readdirSync(checkDir).filter((n) => n.includes('.tmp'));
+      assert.deepEqual(leftovers, [], `Found leftover .tmp files in ${checkDir}: ${leftovers.join(', ')}`);
+    }
+  } finally {
+    cleanupTmp(scratchDir);
+    cleanupTmp(repoDir);
+  }
+});
+
+test('[Red-lock ADV-4] classifyChange normalizes .. traversal out of foreign host dirs (.claude/.agents/.cursor) back to code', () => {
+  assert.equal(
+    classifyChange('.claude/../src/app.ts'),
+    'code',
+    'classifyChange(.claude/../src/app.ts) must normalize .. and return code (not ignore)',
+  );
+  assert.equal(classifyChange('.agents/../src/app.ts'), 'code');
+  assert.equal(classifyChange('.cursor/../src/app.ts'), 'code');
+});
+
+test('[Red-lock REQ-12] mark-review-needed ignores foreign host dirs (.cursor/.claude/.agents) while still recording src/app.ts', () => {
+  const dir = mkTmpRepo();
+  try {
+    const foreignWrites = [
+      '.cursor/rules/bar.mdc',
+      '.claude/hooks/custom.mjs',
+      '.agents/rules/foo.md',
+      '.agents/scripts/helper.ts',
+    ];
+    for (const fp of foreignWrites) {
+      const r = runHook('mark-review-needed', {
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Write',
+        cwd: dir,
+        tool_input: { file_path: fp },
+      }, { cwd: dir });
+      assert.equal(r.status, 0);
+    }
+
+    const needsReviewPath = path.join(dir, '.cac', '.needs-review');
+    const afterForeign = fs.existsSync(needsReviewPath)
+      ? fs.readFileSync(needsReviewPath, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+      : [];
+    assert.deepEqual(
+      afterForeign,
+      [],
+      `mark-review-needed must NOT record foreign host files into .cac/.needs-review, got: ${JSON.stringify(afterForeign)}`,
+    );
+
+    const rSrc = runHook('mark-review-needed', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Write',
+      cwd: dir,
+      tool_input: { file_path: 'src/app.ts' },
+    }, { cwd: dir });
+    assert.equal(rSrc.status, 0);
+    const recorded = fs.readFileSync(needsReviewPath, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(recorded, ['src/app.ts']);
+  } finally {
+    cleanupTmp(dir);
   }
 });

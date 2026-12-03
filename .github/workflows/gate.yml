@@ -46,7 +46,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $listed = @(
             'setup.ps1',
-            'scripts/windows-host-probe.ps1'
+            'scripts/windows-host-probe.ps1',
+            '.cac/tests/ps1-shell.test.ps1'
           )
           foreach ($rel in $listed) {
             if (-not (Test-Path -LiteralPath $rel)) {
@@ -117,6 +118,16 @@ jobs:
             exit 1
           }
           node .cac/tests/run-all.mjs --level all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: PowerShell contract test suite (ps1-shell.test.ps1)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath '.cac/tests/ps1-shell.test.ps1')) {
+            Write-Error ".cac/tests/ps1-shell.test.ps1 missing -- refusing silent skip"
+            exit 1
+          }
+          & pwsh -NoProfile -File .cac/tests/ps1-shell.test.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: End-to-end temp install / upgrade / conflict / fault-injection / uninstall (PowerShell setup.ps1)

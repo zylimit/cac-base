@@ -12,6 +12,8 @@
 #   7. setup.ps1 -Uninstall safe teardown (removes unmodified managed files, keeps user-modified .cac/rules/AGENTS.md & rules)
 #   8. Multi-tool coexistence: install -> upgrade -Force -> -Uninstall -Force preserves external AGENTS.md, .claude/CLAUDE.md, .agents/rules/init.md, .cursor/rules/init.mdc byte-for-byte
 #   9. scripts/windows-host-probe.ps1 -SetupOnly sandbox & redaction smoke check
+#  10. External cwd setup.ps1 doctor -SourceCheck / --source-check
+#  11. [Red-lock REQ-13] Mixed-case subcommand (setup.ps1 Doctor -DryRun / Doctor) must execute doctor or fail fast, never install into ./Doctor/.cac/
 
 [CmdletBinding()]
 param()
@@ -124,11 +126,14 @@ try {
   Push-Location -LiteralPath $workCwd
   try {
     $rTypo = Invoke-PsScript $SetupPs1 @('--dryrun')
+    $rCase = Invoke-PsScript $SetupPs1 @('--Dry-Run')
   } finally {
     Pop-Location
   }
   Assert-True ($rTypo.ExitCode -eq 2) ("Expected setup.ps1 --dryrun to exit 2, got " + $rTypo.ExitCode)
   Assert-True (-not (Test-Path -LiteralPath (Join-Path $workCwd '--dryrun'))) 'setup.ps1 must NOT create directory --dryrun'
+  Assert-True ($rCase.ExitCode -eq 2) ("Expected setup.ps1 --Dry-Run to exit 2, got " + $rCase.ExitCode)
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $workCwd '--Dry-Run'))) 'setup.ps1 must NOT create directory --Dry-Run'
 
   $conTarget = Join-Path $TmpBase 'CON'
   $rCon = Invoke-PsScript $SetupPs1 @($conTarget)
@@ -260,6 +265,38 @@ try {
   Assert-True ([string]$probeObj.hostEnv.CAC_DUMMY_SECRET_TOKEN -match '^\[REDACTED len=') 'Expected redacted CAC_DUMMY_SECRET_TOKEN'
   Assert-True (Test-Path -LiteralPath (Join-Path $ProbeSandboxToClean '.cac/hooks/probe-hook.mjs')) 'Probe sandbox missing probe-hook.mjs'
   Step-Pass 'windows-host-probe.ps1 -SetupOnly verified sandbox creation and strict token redaction'
+
+  # 10. External cwd doctor -SourceCheck / --source-check
+  $extCwd = Join-Path $TmpBase 'ext-doctor-cwd'
+  New-Item -ItemType Directory -Path $extCwd -Force | Out-Null
+  Push-Location -LiteralPath $extCwd
+  try {
+    $rDocPs = Invoke-PsScript $SetupPs1 @('doctor', '-SourceCheck', '-Json')
+    $rDocPosix = Invoke-PsScript $SetupPs1 @('doctor', '--source-check', '--json')
+  } finally {
+    Pop-Location
+  }
+  Assert-True ($rDocPs.ExitCode -eq 0) ("setup.ps1 doctor -SourceCheck from external cwd failed with exit " + $rDocPs.ExitCode + ": " + $rDocPs.Stdout)
+  $docPsObj = $rDocPs.Stdout | ConvertFrom-Json
+  Assert-True ([bool]$docPsObj.ok) 'setup.ps1 doctor -SourceCheck JSON ok must be true'
+  Assert-True ($rDocPosix.ExitCode -eq 0) ("setup.ps1 doctor --source-check from external cwd failed with exit " + $rDocPosix.ExitCode + ": " + $rDocPosix.Stdout)
+  $docPosixObj = $rDocPosix.Stdout | ConvertFrom-Json
+  Assert-True ([bool]$docPosixObj.ok) 'setup.ps1 doctor --source-check JSON ok must be true'
+  Step-Pass 'setup.ps1 doctor -SourceCheck and --source-check passed from external cwd'
+
+  # 11. [Red-lock REQ-13] Mixed-case subcommand Doctor must NOT be misparsed as install target ./Doctor/.cac/
+  Push-Location -LiteralPath $lightTarget
+  try {
+    $rCapDry = Invoke-PsScript $SetupPs1 @('Doctor', '-DryRun')
+  } finally {
+    Pop-Location
+  }
+  $looksLikeInstallDryRun = ($rCapDry.Stdout -match 'dry-run:') -and ($rCapDry.Stdout -match 'Doctor')
+  Assert-True (-not $looksLikeInstallDryRun) ("setup.ps1 Doctor -DryRun misparsed Doctor as install target dir! stdout=" + $rCapDry.Stdout)
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $lightTarget 'Doctor'))) 'setup.ps1 Doctor -DryRun must NOT create ./Doctor directory'
+  $validCapDry = ($rCapDry.ExitCode -eq 2) -or (($rCapDry.ExitCode -eq 0) -and ($rCapDry.Stdout -match 'doctor:'))
+  Assert-True $validCapDry ("setup.ps1 Doctor -DryRun must either run doctor or exit 2, got exit=" + $rCapDry.ExitCode + " stdout=" + $rCapDry.Stdout)
+  Step-Pass '[Red-lock REQ-13] setup.ps1 Doctor -DryRun executes doctor or exits 2 without treating Doctor as an install target'
 
   Write-Host ("1..{0} ALL PASSED" -f $PassCount)
   exit 0

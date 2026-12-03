@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
-  projectDir, readStdinJson, readTextFile, pendingReviewLines, emit, gateModeOf, runFailClosed,
+  projectDir, readStdinJson, readTextFile, writeFileAtomic, pendingReviewLines, emit, gateModeOf, runFailClosed,
 } from './lib/io.mjs';
 import { gateLog } from './lib/gatelog.mjs';
 import { recentlyAdvised, recordAdvised, clearAdvised } from './lib/advise-dedup.mjs';
@@ -29,8 +29,7 @@ function readStrikes(file, sig) {
 }
 
 function writeStrikes(file, sig, n) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `sig=${sig}\ncount=${n}\n`, 'utf8');
+  writeFileAtomic(file, `sig=${sig}\ncount=${n}\n`);
 }
 
 function blockWith(reason, root) {

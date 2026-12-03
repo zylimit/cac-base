@@ -1065,4 +1065,89 @@ describe('installer & setup CLI contract', () => {
     const rDoc = runNode(DOCTOR_CLI, [target, '--json']);
     assert.equal(rDoc.status, 0, rDoc.stdout + rDoc.stderr);
   });
+
+  test('install emits 1-line .gitignore hint on stderr for unignored downstream git repos while staying silent under --dry-run, --json, ignored .cac/, and F-03 outer parent .git', () => {
+    const gitRun = (cwd, args) => spawnSync('git', args, {
+      cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+    });
+    const initGitRepo = (dir) => {
+      fs.mkdirSync(dir, { recursive: true });
+      gitRun(dir, ['init', '-b', 'main']);
+      if (!fs.existsSync(path.join(dir, '.git'))) gitRun(dir, ['init']);
+      gitRun(dir, ['config', 'user.email', 'tester@cac-base.local']);
+      gitRun(dir, ['config', 'user.name', 'CacTester']);
+      gitRun(dir, ['config', 'commit.gpgsign', 'false']);
+      fs.writeFileSync(path.join(dir, 'README.md'), '# downstream project\n', 'utf8');
+      gitRun(dir, ['add', 'README.md']);
+      const c = gitRun(dir, ['commit', '-m', 'chore: init repo']);
+      assert.equal(c.status, 0, `git commit failed: ${c.stderr}`);
+    };
+
+    const repo = nextDir('install-gitignore-hint');
+    initGitRepo(repo);
+
+    // 1. --dry-run must NOT write .cac and must NOT emit .gitignore hint
+    const rDry = runNode(CAC_CLI, ['install', '--target', repo, '--dry-run']);
+    assert.equal(rDry.status, 0, rDry.stderr);
+    assert.equal(fs.existsSync(path.join(repo, '.cac')), false);
+    assert.doesNotMatch(rDry.stderr, /\.gitignore/);
+
+    // 2. --json must emit clean single-line JSON on stdout and must NOT emit .gitignore hint on stderr
+    const rJson = runNode(CAC_CLI, ['install', '--target', repo, '--json']);
+    assert.equal(rJson.status, 0, rJson.stderr);
+    assert.equal(rJson.stdout.trim().split(/\r?\n/).length, 1);
+    assert.equal(JSON.parse(rJson.stdout.trim()).status, 'ok');
+    assert.doesNotMatch(rJson.stderr, /\.gitignore/);
+
+    // 3. Real install (human mode, non-dry-run, non-json) emits exactly 1 .gitignore hint line on stderr
+    fs.rmSync(path.join(repo, '.cac'), { recursive: true, force: true });
+    const rHuman = runNode(CAC_CLI, ['install', '--target', repo]);
+    assert.equal(rHuman.status, 0, rHuman.stderr);
+    const hintLines = rHuman.stderr.trim().split(/\r?\n/).filter((l) => l.includes('.gitignore'));
+    assert.equal(hintLines.length, 1, `expected exactly 1 .gitignore hint line on stderr, got: ${JSON.stringify(rHuman.stderr)}`);
+    assert.match(hintLines[0], /\.cac\//);
+
+    // 4. Once .gitignore ignores /.cac/, subsequent install/upgrade emits no .gitignore hint
+    fs.writeFileSync(path.join(repo, '.gitignore'), '/.cac/\n', 'utf8');
+    const rIgnored = runNode(CAC_CLI, ['upgrade', '--target', repo]);
+    assert.equal(rIgnored.status, 0, rIgnored.stderr);
+    assert.doesNotMatch(rIgnored.stderr, /\.gitignore/);
+
+    // 5. F-03 outer parent .git: installing into uninitialized child dir must NOT emit .gitignore hint
+    const outerParent = nextDir('install-f03-outer-parent');
+    initGitRepo(outerParent);
+    const childDir = path.join(outerParent, 'child-no-git');
+    const rF03 = runNode(CAC_CLI, ['install', '--target', childDir]);
+    assert.equal(rF03.status, 0, rF03.stderr);
+    assert.doesNotMatch(rF03.stderr, /\.gitignore/, 'F-03 outer parent .git must not cause .gitignore hint');
+  });
+
+  test('setup.ps1 stays pure 7-bit ASCII without BOM, setup.sh stays LF without CR, and external cwd setup.sh doctor --source-check exits 0 with +x verification', () => {
+    const setupPs1Bytes = fs.readFileSync(path.join(REPO_ROOT, 'setup.ps1'));
+    const hasBom = setupPs1Bytes.length >= 3
+      && setupPs1Bytes[0] === 0xef
+      && setupPs1Bytes[1] === 0xbb
+      && setupPs1Bytes[2] === 0xbf;
+    assert.equal(hasBom, false, 'setup.ps1 must NOT contain UTF-8 BOM');
+    for (let i = 0; i < setupPs1Bytes.length; i += 1) {
+      assert.ok(
+        setupPs1Bytes[i] < 0x80,
+        `setup.ps1 contains non-ASCII byte 0x${setupPs1Bytes[i].toString(16)} at offset ${i}`,
+      );
+    }
+
+    const setupShBytes = fs.readFileSync(SETUP_SH);
+    assert.equal(setupShBytes.includes(0x0d), false, 'setup.sh must NOT contain CR (0x0D) bytes');
+
+    if (hasPosixBash()) {
+      const rExt = runSetupSh(['doctor', '--source-check'], { cwd: os.tmpdir() });
+      assert.equal(rExt.status, 0, `external cwd setup.sh doctor --source-check failed: ${rExt.stdout} ${rExt.stderr}`);
+      assert.match(rExt.stdout, /setup\.sh 具备 POSIX 可执行权限 \(\+x\)/);
+      assert.match(rExt.stdout, /doctor: 通过/);
+    }
+  });
 });
